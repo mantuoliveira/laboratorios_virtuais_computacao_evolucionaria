@@ -1,0 +1,1005 @@
+import tkinter as tk
+from tkinter import ttk
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+# --- Configurações das Funções Objetivo ---
+class ObjectiveFunction:
+    def __init__(self, name, formula_str, func, grad, hess, bounds):
+        self.name = name
+        self.formula_str = formula_str
+        self.func = func
+        self.grad = grad
+        self.hess = hess
+        self.bounds = bounds # (x_min, x_max, y_min, y_max)
+
+def func_symmetric(x, y):
+    return x**2 + y**2
+
+def grad_symmetric(x, y):
+    return np.array([2*x, 2*y])
+
+def hess_symmetric(x, y):
+    return np.array([[2.0, 0.0], [0.0, 2.0]])
+
+def func_elongated(x, y):
+    return 0.5 * x**2 + 10 * y**2
+
+def grad_elongated(x, y):
+    return np.array([1.0*x, 20*y])
+
+def hess_elongated(x, y):
+    return np.array([[1.0, 0.0], [0.0, 20.0]])
+
+def func_matyas(x, y):
+    # Função de Matyas: mínimo global único em (0,0), prato largo
+    return 0.26 * (x**2 + y**2) - 0.48 * x * y
+
+def grad_matyas(x, y):
+    dx = 0.52 * x - 0.48 * y
+    dy = 0.52 * y - 0.48 * x
+    return np.array([dx, dy])
+
+def hess_matyas(x, y):
+    return np.array([[0.52, -0.48], [-0.48, 0.52]])
+
+def func_himmelblau(x, y):
+    # 4 mínimos locais
+    return (x**2 + y - 11)**2 + (x + y**2 - 7)**2
+
+def grad_himmelblau(x, y):
+    dx = 2 * (x**2 + y - 11) * (2*x) + 2 * (x + y**2 - 7)
+    dy = 2 * (x**2 + y - 11) + 2 * (x + y**2 - 7) * (2*y)
+    return np.array([dx, dy])
+
+def hess_himmelblau(x, y):
+    dxx = 12 * x**2 + 4 * y - 42
+    dxy = 4 * x + 4 * y
+    dyy = 4 * x + 12 * y**2 - 26
+    return np.array([[dxx, dxy], [dxy, dyy]])
+
+# Lista de funções disponíveis
+FUNCTIONS = {
+    "Quadrática Simétrica": ObjectiveFunction(
+        "Quadrática Simétrica", 
+        "f(x,y) = x² + y²", 
+        func_symmetric, grad_symmetric, hess_symmetric, (-5, 5, -5, 5)
+    ),
+    "Quadrática Alongada (Zig-Zag)": ObjectiveFunction(
+        "Quadrática Alongada", 
+        "f(x,y) = 0.5x² + 10y²", 
+        func_elongated, grad_elongated, hess_elongated, (-6, 6, -6, 6) # Ajustado para limites quadrados
+    ),
+    "Matyas (Único Mínimo)": ObjectiveFunction(
+        "Matyas", 
+        "f(x,y) = 0.26(x²+y²) - 0.48xy", 
+        func_matyas, grad_matyas, hess_matyas, (-10, 10, -10, 10)
+    ),
+    "Himmelblau (4 Mínimos)": ObjectiveFunction(
+        "Himmelblau", 
+        "f(x,y) = (x²+y-11)² + (x+y²-7)²", 
+        func_himmelblau, grad_himmelblau, hess_himmelblau, (-6, 6, -6, 6)
+    )
+}
+
+class GradientDescentLab:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Laboratório Virtual: Gradiente Descendente")
+        self.root.geometry("1400x900")
+
+        # Estado da Simulação
+        self.current_func_name = "Quadrática Simétrica"
+        self.running = False
+        self.paused = False
+        self.path_x = []
+        self.path_y = []
+        self.path_z = []
+        self.iter_count = 0
+        self.quiver_grad = None
+        self.quiver_neg_grad = None
+        self.scatter_point = None
+        self.line_path = None
+        self.timer_id = None
+        self.dragging_start_point = False
+        self.start_x = None
+        self.start_y = None
+        self.grad_vector_scale = 1.0
+        self.safety_coord_multiplier = 200.0
+        self.safety_step_multiplier = 120.0
+        self.safety_grad_multiplier = 2_000_000.0
+        self.adam_m = np.zeros(2, dtype=float)
+        self.adam_v = np.zeros(2, dtype=float)
+        self.adam_t = 0
+
+        # --- Layout Principal ---
+        # Painel Direito (Controles e Info) - Fixo à direita
+        self.right_frame = tk.Frame(root, bg="#f0f0f0", width=300)
+        self.right_frame.pack(side=tk.RIGHT, fill=tk.Y)
+        self.right_frame.pack_propagate(False) # Força largura fixa
+
+        # Painel Esquerdo (Gráfico Principal)
+        self.left_frame = tk.Frame(root, bg="white")
+        self.left_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        # Painel Central (Gráfico de Custo)
+        self.center_frame = tk.Frame(root, bg="white")
+        self.center_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        # --- Configuração dos Gráficos (Matplotlib) ---
+        
+        # 1. Gráfico Principal (Esquerda)
+        self.fig = plt.Figure(figsize=(6, 6), dpi=100)
+        self.ax_main = self.fig.add_subplot(111)
+        # Garante aspecto quadrado (equal) ajustando a caixa do plot
+        self.ax_main.set_aspect('equal', adjustable='box')
+        
+        self.canvas = FigureCanvasTkAgg(self.fig, master=self.left_frame)
+        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+        # Eventos do Mouse
+        self.canvas.mpl_connect('button_press_event', self.on_mouse_press)
+        self.canvas.mpl_connect('motion_notify_event', self.on_mouse_move)
+        self.canvas.mpl_connect('button_release_event', self.on_mouse_release)
+
+        # 2. Gráfico de Evolução (Custo) - Painel Central
+        self.fig_cost = plt.Figure(figsize=(6, 8), dpi=100)
+        self.ax_cost = self.fig_cost.add_subplot(111)
+        self.ax_cost.set_title("Evolução do Custo")
+        self.ax_cost.set_xlabel("Iterações")
+        self.ax_cost.set_ylabel("Valor f(x,y)")
+        self.ax_cost.grid(True, linestyle='--', alpha=0.5)
+
+        self.canvas_cost = FigureCanvasTkAgg(self.fig_cost, master=self.center_frame)
+        self.canvas_cost.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+        # --- Widgets do Painel Direito ---
+        
+        # Título
+        tk.Label(self.right_frame, text="Controles & Monitoramento", font=("Arial", 14, "bold"), bg="#f0f0f0").pack(pady=10)
+
+        # Container com Scroll (caso precise, mas vamos tentar fixo)
+        self.controls_container = tk.Frame(self.right_frame, bg="#f0f0f0")
+        self.controls_container.pack(fill=tk.BOTH, expand=True, padx=5)
+
+        # Seleção de Função
+        tk.Label(self.controls_container, text="Função Objetivo:", bg="#f0f0f0").pack(anchor="w", padx=10)
+        self.combo_func = ttk.Combobox(self.controls_container, values=list(FUNCTIONS.keys()), state="readonly")
+        self.combo_func.current(0)
+        self.combo_func.pack(fill=tk.X, padx=10, pady=5)
+        self.combo_func.bind("<<ComboboxSelected>>", self.update_function_plot)
+
+        # Fórmula
+        self.lbl_formula = tk.Label(self.controls_container, text="", font=("Courier", 10), bg="#e0e0e0", wraplength=280)
+        self.lbl_formula.pack(fill=tk.X, padx=10, pady=5)
+
+        # Parâmetros Numéricos
+        tk.Label(self.controls_container, text="Taxa de Aprendizagem (alpha):", bg="#f0f0f0").pack(anchor="w", padx=10, pady=(10,0))
+        self.scale_alpha = tk.Scale(self.controls_container, from_=0.001, to=1.0, resolution=0.001, orient=tk.HORIZONTAL, bg="#f0f0f0")
+        self.scale_alpha.set(0.1)
+        self.scale_alpha.pack(fill=tk.X, padx=10)
+
+        self.use_newton_var = tk.BooleanVar(value=False)
+        self.check_newton = tk.Checkbutton(
+            self.controls_container,
+            text="Correção Hessiana (Newton)",
+            variable=self.use_newton_var,
+            command=self.on_newton_toggle,
+            bg="#f0f0f0",
+            anchor="w",
+            justify=tk.LEFT
+        )
+        self.check_newton.pack(fill=tk.X, padx=10, pady=(2, 2))
+
+        self.use_adam_var = tk.BooleanVar(value=False)
+        self.check_adam = tk.Checkbutton(
+            self.controls_container,
+            text="Método ADAM",
+            variable=self.use_adam_var,
+            command=self.on_adam_toggle,
+            bg="#f0f0f0",
+            anchor="w",
+            justify=tk.LEFT
+        )
+        self.check_adam.pack(fill=tk.X, padx=10, pady=(0, 2))
+
+        self.frame_adam_params = tk.Frame(self.controls_container, bg="#f0f0f0")
+        tk.Label(self.frame_adam_params, text="ADAM β1 (momento):", bg="#f0f0f0").pack(anchor="w")
+        self.scale_adam_beta1 = tk.Scale(
+            self.frame_adam_params,
+            from_=0.50,
+            to=0.99,
+            resolution=0.001,
+            orient=tk.HORIZONTAL,
+            bg="#f0f0f0",
+            command=self.on_adam_params_change
+        )
+        self.scale_adam_beta1.set(0.90)
+        self.scale_adam_beta1.pack(fill=tk.X)
+
+        tk.Label(self.frame_adam_params, text="ADAM β2 (variância):", bg="#f0f0f0").pack(anchor="w")
+        self.scale_adam_beta2 = tk.Scale(
+            self.frame_adam_params,
+            from_=0.9000,
+            to=0.9999,
+            resolution=0.0001,
+            orient=tk.HORIZONTAL,
+            bg="#f0f0f0",
+            command=self.on_adam_params_change
+        )
+        self.scale_adam_beta2.set(0.9990)
+        self.scale_adam_beta2.pack(fill=tk.X)
+
+        self.lbl_speed = tk.Label(self.controls_container, text="Velocidade (ms):", bg="#f0f0f0")
+        self.lbl_speed.pack(anchor="w", padx=10, pady=(5,0))
+        self.scale_speed = tk.Scale(self.controls_container, from_=1, to=1000, orient=tk.HORIZONTAL, bg="#f0f0f0")
+        self.scale_speed.set(100)
+        self.scale_speed.pack(fill=tk.X, padx=10)
+
+        tk.Label(self.controls_container, text="Máximo de Iterações:", bg="#f0f0f0").pack(anchor="w", padx=10, pady=(5,0))
+        self.scale_max_iter = tk.Scale(self.controls_container, from_=10, to=1000, orient=tk.HORIZONTAL, bg="#f0f0f0")
+        self.scale_max_iter.set(100)
+        self.scale_max_iter.pack(fill=tk.X, padx=10)
+        
+        # Configurações Visuais
+        tk.Label(self.controls_container, text="Nº Curvas de Nível:", bg="#f0f0f0").pack(anchor="w", padx=10, pady=(5,0))
+        self.scale_contours = tk.Scale(self.controls_container, from_=5, to=100, orient=tk.HORIZONTAL, bg="#f0f0f0", command=lambda x: self.update_function_plot())
+        self.scale_contours.set(25)
+        self.scale_contours.pack(fill=tk.X, padx=10)
+
+        tk.Label(self.controls_container, text="Tamanho da Fonte:", bg="#f0f0f0").pack(anchor="w", padx=10, pady=(5,0))
+        self.scale_fontsize = tk.Scale(self.controls_container, from_=8, to=20, orient=tk.HORIZONTAL, bg="#f0f0f0", command=self.update_font_size)
+        self.scale_fontsize.set(10)
+        self.scale_fontsize.pack(fill=tk.X, padx=10)
+
+        # Botão de Pausa
+        self.btn_pause = tk.Button(self.controls_container, text="Pausar Animação", command=self.toggle_pause, bg="#dddddd", state="disabled")
+        self.btn_pause.pack(fill=tk.X, padx=10, pady=10)
+
+        # Informações de Status
+        self.frame_stats = tk.LabelFrame(self.controls_container, text="Estado Atual", bg="#f0f0f0")
+        self.frame_stats.pack(fill=tk.X, padx=10, pady=10)
+
+        self.lbl_pos = tk.Label(self.frame_stats, text="Posição (x, y): -", bg="#f0f0f0")
+        self.lbl_pos.pack(anchor="w", padx=5)
+        
+        self.lbl_val = tk.Label(self.frame_stats, text="Valor f(x, y): -", bg="#f0f0f0")
+        self.lbl_val.pack(anchor="w", padx=5)
+
+        self.lbl_grad = tk.Label(self.frame_stats, text="Gradiente: -", bg="#f0f0f0")
+        self.lbl_grad.pack(anchor="w", padx=5)
+
+        self.lbl_iter = tk.Label(self.frame_stats, text="Iteração: 0", bg="#f0f0f0")
+        self.lbl_iter.pack(anchor="w", padx=5)
+
+        self.lbl_status = tk.Label(
+            self.frame_stats,
+            text="Status: Pronto para selecionar o ponto inicial",
+            bg="#f0f0f0",
+            wraplength=270,
+            justify=tk.LEFT
+        )
+        self.lbl_status.pack(anchor="w", padx=5, pady=(4, 2))
+
+        # Inicializa o gráfico
+        self.update_function_plot()
+
+    def toggle_pause(self):
+        if not self.running and not self.paused:
+            return # Nada para pausar se não estiver rodando
+            
+        self.paused = not self.paused
+        if self.paused:
+            self.btn_pause.config(text="Continuar Animação", bg="#aaffaa")
+            self.set_status("Simulação pausada")
+        else:
+            self.btn_pause.config(text="Pausar Animação", bg="#dddddd")
+            self.set_status("Simulação em execução")
+            self.step_gradient_descent() # Retoma o loop
+
+    def on_newton_toggle(self):
+        if self.use_newton_var.get() and self.use_adam_var.get():
+            self.use_adam_var.set(False)
+            self.on_adam_toggle()
+
+        self.reset_optimizer_state()
+        if self.start_x is None or self.start_y is None:
+            return
+        if self.running:
+            return
+        self.update_start_point(self.start_x, self.start_y)
+
+    def on_adam_toggle(self):
+        adam_active = self.use_adam_var.get()
+
+        if adam_active:
+            self.use_newton_var.set(False)
+            self.check_newton.config(state="disabled")
+            self.frame_adam_params.pack(fill=tk.X, padx=10, pady=(0, 4), before=self.lbl_speed)
+        else:
+            self.check_newton.config(state="normal")
+            self.frame_adam_params.pack_forget()
+
+        self.reset_optimizer_state()
+
+        if self.start_x is None or self.start_y is None:
+            return
+        if self.running:
+            return
+        self.update_start_point(self.start_x, self.start_y)
+
+    def on_adam_params_change(self, _=None):
+        self.reset_optimizer_state()
+        if self.start_x is None or self.start_y is None:
+            return
+        if self.running:
+            return
+        if not self.use_adam_var.get():
+            return
+        self.update_start_point(self.start_x, self.start_y)
+
+    def update_font_size(self, val):
+        size = int(val)
+        font_config = ("Arial", size)
+        
+        def apply_font_recursive(widget):
+            try:
+                # Tenta configurar fonte se o widget suportar
+                widget.config(font=font_config)
+            except:
+                pass
+            # Chama recursivamente para filhos
+            for child in widget.winfo_children():
+                apply_font_recursive(child)
+        
+        # Aplica a todos os widgets dentro do frame da direita
+        apply_font_recursive(self.controls_container)
+        
+        # O título do painel direito
+        for widget in self.right_frame.winfo_children():
+             if isinstance(widget, tk.Label) and widget.cget("text") == "Controles & Monitoramento":
+                 widget.config(font=("Arial", size + 4, "bold"))
+             else:
+                 try:
+                    widget.config(font=font_config)
+                 except:
+                    pass
+
+    def set_status(self, message):
+        self.lbl_status.config(text=f"Status: {message}")
+
+    def get_descent_legend_label(self):
+        if self.use_adam_var.get():
+            return "Descida ADAM"
+        if self.use_newton_var.get():
+            return "Descida Newton (-H⁻¹g)"
+        return "Descida (-g)"
+
+    def format_number(self, value, precision=2):
+        if value is None or not np.isfinite(value):
+            return "-"
+        return f"{float(value):.{precision}f}"
+
+    def reset_optimizer_state(self):
+        self.adam_m = np.zeros(2, dtype=float)
+        self.adam_v = np.zeros(2, dtype=float)
+        self.adam_t = 0
+
+    def get_numeric_limits(self, func_bounds):
+        span = max(func_bounds[1] - func_bounds[0], func_bounds[3] - func_bounds[2], 1.0)
+        max_abs_coord = span * self.safety_coord_multiplier
+        return {
+            "max_abs_coord": max_abs_coord,
+            "max_step_norm": span * self.safety_step_multiplier,
+            "max_grad_norm": span * self.safety_grad_multiplier,
+            "max_cost_abs": (max_abs_coord ** 4) * 10.0
+        }
+
+    def validate_point(self, x, y, limits):
+        if not np.isfinite(x) or not np.isfinite(y):
+            return False, "coordenada não finita detectada."
+        if max(abs(x), abs(y)) > limits["max_abs_coord"]:
+            return False, f"ponto divergiu além do limite de segurança ({limits['max_abs_coord']:.1f})."
+        return True, ""
+
+    def validate_cost(self, value, limits):
+        if value is None or not np.isfinite(value):
+            return False, "valor de custo não finito detectado."
+        if abs(value) > limits["max_cost_abs"]:
+            return False, "valor de custo excedeu o limite de segurança."
+        return True, ""
+
+    def safe_eval_value(self, func_data, x, y):
+        try:
+            with np.errstate(over='raise', invalid='raise', divide='raise'):
+                value = func_data.func(x, y)
+            value = float(value)
+        except (FloatingPointError, OverflowError, ValueError, TypeError):
+            return None, "falha numérica no cálculo de f(x, y)."
+
+        if not np.isfinite(value):
+            return None, "f(x, y) resultou em valor não finito."
+        return value, ""
+
+    def safe_eval_grad(self, func_data, x, y):
+        try:
+            with np.errstate(over='raise', invalid='raise', divide='raise'):
+                grad = np.asarray(func_data.grad(x, y), dtype=float).reshape(-1)
+        except (FloatingPointError, OverflowError, ValueError, TypeError):
+            return None, "falha numérica no cálculo do gradiente."
+
+        if grad.size < 2:
+            return None, "gradiente inválido retornado pela função."
+
+        grad = grad[:2]
+        if not np.all(np.isfinite(grad)):
+            return None, "gradiente não finito detectado."
+
+        return grad, ""
+
+    def safe_eval_hessian(self, func_data, x, y):
+        try:
+            with np.errstate(over='raise', invalid='raise', divide='raise'):
+                hess = np.asarray(func_data.hess(x, y), dtype=float)
+        except (FloatingPointError, OverflowError, ValueError, TypeError, AttributeError):
+            return None, "falha numérica no cálculo da Hessiana."
+
+        if hess.shape != (2, 2):
+            return None, "Hessiana inválida retornada pela função."
+
+        if not np.all(np.isfinite(hess)):
+            return None, "Hessiana não finita detectada."
+
+        return hess, ""
+
+    def get_adam_hyperparams(self):
+        beta1 = float(self.scale_adam_beta1.get())
+        beta2 = float(self.scale_adam_beta2.get())
+        epsilon = 1e-8
+
+        if not (0.0 < beta1 < 1.0):
+            return None, None, None, "parâmetro β1 do ADAM fora de (0, 1)."
+        if not (0.0 < beta2 < 1.0):
+            return None, None, None, "parâmetro β2 do ADAM fora de (0, 1)."
+
+        return beta1, beta2, epsilon, ""
+
+    def compute_adam_direction(self, grad, beta1, beta2, epsilon, m_prev, v_prev, t_prev):
+        with np.errstate(over='raise', invalid='raise', divide='raise'):
+            m_new = beta1 * m_prev + (1.0 - beta1) * grad
+            v_new = beta2 * v_prev + (1.0 - beta2) * (grad ** 2)
+
+        t_new = t_prev + 1
+        bias_m = 1.0 - (beta1 ** t_new)
+        bias_v = 1.0 - (beta2 ** t_new)
+        if bias_m <= 1e-15 or bias_v <= 1e-15:
+            return None, None, None, None, "correção de viés do ADAM inválida."
+
+        with np.errstate(over='raise', invalid='raise', divide='raise'):
+            m_hat = m_new / bias_m
+            v_hat = v_new / bias_v
+            v_hat = np.maximum(v_hat, 0.0)
+            direction = m_hat / (np.sqrt(v_hat) + epsilon)
+
+        if not np.all(np.isfinite(direction)):
+            return None, None, None, None, "direção do ADAM não finita."
+
+        return direction, m_new, v_new, t_new, ""
+
+    def compute_descent_direction(self, func_data, x, y, grad, update_optimizer_state=False, use_adam_state_for_preview=False):
+        direction = np.asarray(grad, dtype=float).reshape(-1)
+        if direction.size < 2:
+            return None, "direção inválida calculada a partir do gradiente."
+        direction = direction[:2]
+
+        if self.use_adam_var.get():
+            beta1, beta2, epsilon, reason = self.get_adam_hyperparams()
+            if reason:
+                return None, reason
+
+            base_m = np.zeros(2, dtype=float)
+            base_v = np.zeros(2, dtype=float)
+            base_t = 0
+            if update_optimizer_state or use_adam_state_for_preview:
+                base_m = np.array(self.adam_m, dtype=float, copy=True)
+                base_v = np.array(self.adam_v, dtype=float, copy=True)
+                base_t = int(self.adam_t)
+
+            try:
+                direction, m_new, v_new, t_new, reason = self.compute_adam_direction(
+                    direction, beta1, beta2, epsilon, base_m, base_v, base_t
+                )
+            except (FloatingPointError, OverflowError):
+                return None, "falha numérica no cálculo da direção ADAM."
+
+            if reason:
+                return None, reason
+
+            if update_optimizer_state:
+                self.adam_m = m_new
+                self.adam_v = v_new
+                self.adam_t = t_new
+
+            return direction, ""
+
+        if not self.use_newton_var.get():
+            return direction, ""
+
+        hess, reason = self.safe_eval_hessian(func_data, x, y)
+        if reason:
+            return None, reason
+
+        try:
+            direction = np.linalg.solve(hess, direction)
+        except np.linalg.LinAlgError:
+            try:
+                direction = np.matmul(np.linalg.pinv(hess), direction)
+            except np.linalg.LinAlgError:
+                return None, "Hessiana singular e não invertível."
+
+        if not np.all(np.isfinite(direction)):
+            return None, "direção de Newton não finita."
+
+        return direction, ""
+
+    def remove_artist_safe(self, artist):
+        if artist is None:
+            return None
+        try:
+            artist.remove()
+        except (ValueError, RuntimeError):
+            pass
+        return None
+
+    def interrupt_simulation(self, reason):
+        self.stop_animation()
+        self.set_status(f"Simulação interrompida: {reason}")
+        self.lbl_iter.config(text=f"Iteração: {self.iter_count} (interrompida)")
+
+    def update_function_plot(self, event=None):
+        self.stop_animation()
+        self.current_func_name = self.combo_func.get()
+        func_data = FUNCTIONS[self.current_func_name]
+        self.grad_vector_scale = self.compute_gradient_scale(func_data)
+        self.reset_optimizer_state()
+        self.start_x = None
+        self.start_y = None
+        self.path_x = []
+        self.path_y = []
+        self.path_z = []
+        self.iter_count = 0
+        self.quiver_grad = None
+        self.quiver_neg_grad = None
+        self.scatter_point = None
+        self.line_path = None
+        
+        self.lbl_formula.config(text=func_data.formula_str)
+        self.lbl_pos.config(text="Posição: -")
+        self.lbl_val.config(text="Valor: -")
+        self.lbl_grad.config(text="Grad: -")
+        self.lbl_iter.config(text="Iteração: 0")
+        self.set_status("Pronto para selecionar o ponto inicial")
+
+        self.ax_main.clear()
+        
+        # Gera grid para contorno
+        bounds = func_data.bounds
+        x = np.linspace(bounds[0], bounds[1], 100)
+        y = np.linspace(bounds[2], bounds[3], 100)
+        X, Y = np.meshgrid(x, y)
+        with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
+            Z = np.asarray(func_data.func(X, Y), dtype=float)
+        Z = np.where(np.isfinite(Z), Z, np.nan)
+
+        # Plot Contorno
+        n_levels = self.scale_contours.get()
+        if np.all(np.isnan(Z)):
+            self.ax_main.text(0.5, 0.5, "Falha numérica ao gerar curvas de nível.", ha='center', va='center', transform=self.ax_main.transAxes)
+            self.set_status("Falha ao desenhar curvas de nível para a função selecionada")
+        else:
+            try:
+                cp = self.ax_main.contour(X, Y, Z, levels=n_levels, cmap='cividis')
+                self.ax_main.clabel(cp, inline=1, fontsize=8)
+            except ValueError:
+                self.ax_main.text(0.5, 0.5, "Curvas de nível indisponíveis para os parâmetros atuais.", ha='center', va='center', transform=self.ax_main.transAxes)
+                self.set_status("Curvas de nível indisponíveis para a função selecionada")
+
+        self.ax_main.set_title(f"Curvas de Nível: {func_data.name}")
+        self.ax_main.set_xlabel("Eixo X")
+        self.ax_main.set_ylabel("Eixo Y")
+        self.ax_main.set_xlim(bounds[0], bounds[1])
+        self.ax_main.set_ylim(bounds[2], bounds[3])
+        self.ax_main.grid(True, linestyle=':', alpha=0.4)
+        
+        # Reforça aspecto quadrado sempre que redesenhar
+        self.ax_main.set_aspect('equal', adjustable='box')
+
+        self.canvas.draw_idle()
+        
+        # Reseta gráfico de custo
+        self.ax_cost.clear()
+        self.ax_cost.set_title("Evolução do Custo")
+        self.ax_cost.set_xlabel("Iterações")
+        self.ax_cost.set_ylabel("Valor f(x,y)")
+        self.ax_cost.grid(True, linestyle='--', alpha=0.5)
+        self.canvas_cost.draw_idle()
+
+    def compute_gradient_scale(self, func_data):
+        bounds = func_data.bounds
+        x = np.linspace(bounds[0], bounds[1], 40)
+        y = np.linspace(bounds[2], bounds[3], 40)
+        X, Y = np.meshgrid(x, y)
+
+        with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
+            grad_values = np.asarray(func_data.grad(X, Y), dtype=float)
+
+        if grad_values.shape[0] < 2:
+            return 1.0
+
+        grad_norm = np.sqrt(grad_values[0]**2 + grad_values[1]**2)
+        grad_norm = grad_norm[np.isfinite(grad_norm)]
+
+        if grad_norm.size == 0:
+            return 1.0
+
+        max_grad = float(np.max(grad_norm))
+        if max_grad < 1e-12:
+            return 1.0
+
+        plot_span = max(bounds[1] - bounds[0], bounds[3] - bounds[2])
+        target_max_arrow = 0.2 * plot_span
+        scale = target_max_arrow / max_grad
+        if not np.isfinite(scale) or scale <= 0:
+            return 1.0
+        return float(np.clip(scale, 1e-8, 1e4))
+
+    def draw_arrows(self, x, y, grad, descent_direction, func_bounds):
+        self.quiver_grad = self.remove_artist_safe(self.quiver_grad)
+        self.quiver_neg_grad = self.remove_artist_safe(self.quiver_neg_grad)
+
+        grad = np.asarray(grad, dtype=float).reshape(-1)
+        if grad.size < 2:
+            return
+        grad = grad[:2]
+        if not np.all(np.isfinite(grad)):
+            return
+
+        descent_direction = np.asarray(descent_direction, dtype=float).reshape(-1)
+        if descent_direction.size < 2:
+            return
+        descent_direction = descent_direction[:2]
+        if not np.all(np.isfinite(descent_direction)):
+            return
+
+        scaled_grad = grad * self.grad_vector_scale
+        scaled_direction = descent_direction * self.grad_vector_scale
+        if not np.all(np.isfinite(scaled_grad)) or not np.all(np.isfinite(scaled_direction)):
+            return
+
+        plot_span = max(func_bounds[1] - func_bounds[0], func_bounds[3] - func_bounds[2])
+        max_visible_arrow = 0.22 * plot_span
+
+        grad_norm = np.linalg.norm(scaled_grad)
+        if grad_norm > max_visible_arrow and grad_norm > 1e-12:
+            scaled_grad = scaled_grad * (max_visible_arrow / grad_norm)
+            grad_norm = max_visible_arrow
+
+        direction_norm = np.linalg.norm(scaled_direction)
+        if direction_norm > max_visible_arrow and direction_norm > 1e-12:
+            scaled_direction = scaled_direction * (max_visible_arrow / direction_norm)
+            direction_norm = max_visible_arrow
+
+        ref_norm = max(grad_norm, direction_norm)
+        if ref_norm < 1e-12:
+            return
+
+        head_size = np.clip(ref_norm * 0.35, 0.01 * plot_span, 0.04 * plot_span)
+        if self.use_adam_var.get():
+            neg_label = '-ADAM'
+        elif self.use_newton_var.get():
+            neg_label = '-H⁻¹g'
+        else:
+            neg_label = '-Gradiente'
+
+        try:
+            if grad_norm > 1e-12:
+                self.quiver_grad = self.ax_main.arrow(
+                    x, y,
+                    scaled_grad[0], scaled_grad[1],
+                    head_width=head_size, head_length=head_size, fc='red', ec='red', label='Gradiente'
+                )
+
+            if direction_norm > 1e-12:
+                self.quiver_neg_grad = self.ax_main.arrow(
+                    x, y,
+                    -scaled_direction[0], -scaled_direction[1],
+                    head_width=head_size, head_length=head_size, fc='blue', ec='blue', label=neg_label
+                )
+        except (OverflowError, ValueError):
+            self.quiver_grad = None
+            self.quiver_neg_grad = None
+
+    def on_mouse_press(self, event):
+        if event.button != 1 or event.inaxes != self.ax_main:
+            return
+
+        if event.xdata is None or event.ydata is None:
+            return
+
+        self.stop_animation()
+        self.clean_dynamic_elements()
+        self.dragging_start_point = self.update_start_point(event.xdata, event.ydata)
+
+    def on_mouse_move(self, event):
+        if not self.dragging_start_point:
+            return
+        if event.inaxes != self.ax_main:
+            return
+        if event.xdata is None or event.ydata is None:
+            return
+
+        self.update_start_point(event.xdata, event.ydata)
+
+    def on_mouse_release(self, event):
+        if event.button != 1 or not self.dragging_start_point:
+            return
+
+        self.dragging_start_point = False
+
+        if event.inaxes == self.ax_main and event.xdata is not None and event.ydata is not None:
+            self.update_start_point(event.xdata, event.ydata)
+
+        if self.start_x is None or self.start_y is None:
+            self.set_status("Selecione um ponto inicial válido")
+            return
+
+        func_data = FUNCTIONS[self.current_func_name]
+        limits = self.get_numeric_limits(func_data.bounds)
+        is_valid_point, reason = self.validate_point(self.start_x, self.start_y, limits)
+        if not is_valid_point:
+            self.set_status(f"Ponto inicial inválido: {reason}")
+            return
+
+        start_z, reason = self.safe_eval_value(func_data, self.start_x, self.start_y)
+        is_valid_cost, reason_cost = self.validate_cost(start_z, limits)
+        if reason or not is_valid_cost:
+            self.set_status(f"Ponto inicial inválido: {reason or reason_cost}")
+            return
+
+        self.reset_optimizer_state()
+        self.path_x = [self.start_x]
+        self.path_y = [self.start_y]
+        self.path_z = [start_z]
+        self.iter_count = 0
+        self.running = True
+        self.paused = False
+        self.btn_pause.config(state="normal", text="Pausar Animação", bg="#dddddd")
+        self.set_status("Simulação em execução")
+        
+        self.line_path, = self.ax_main.plot([], [], 'b.-', markersize=3, linewidth=1)
+        
+        self.step_gradient_descent()
+
+    def update_start_point(self, x, y):
+        func_data = FUNCTIONS[self.current_func_name]
+        limits = self.get_numeric_limits(func_data.bounds)
+
+        is_valid, reason = self.validate_point(x, y, limits)
+        if not is_valid:
+            self.set_status(f"Ponto fora dos limites de segurança: {reason}")
+            return False
+
+        grad, reason = self.safe_eval_grad(func_data, x, y)
+        if reason:
+            self.set_status(f"Ponto inválido: {reason}")
+            return False
+
+        grad_norm = np.linalg.norm(grad)
+        if grad_norm > limits["max_grad_norm"]:
+            self.set_status("Ponto inválido: gradiente muito alto para simulação segura")
+            return False
+
+        direction, reason = self.compute_descent_direction(func_data, x, y, grad)
+        if reason:
+            self.set_status(f"Ponto inválido: {reason}")
+            return False
+
+        val, reason = self.safe_eval_value(func_data, x, y)
+        is_valid_cost, reason_cost = self.validate_cost(val, limits)
+        if reason or not is_valid_cost:
+            self.set_status(f"Ponto inválido: {reason or reason_cost}")
+            return False
+
+        self.start_x = x
+        self.start_y = y
+
+        if self.scatter_point is None:
+            self.scatter_point, = self.ax_main.plot(x, y, 'ko', markersize=5)
+        else:
+            self.scatter_point.set_data([x], [y])
+
+        self.draw_arrows(x, y, grad, direction, func_data.bounds)
+
+        current_legend = self.ax_main.get_legend()
+        if current_legend:
+            current_legend.remove()
+        descent_label = self.get_descent_legend_label()
+        self.ax_main.legend(['Ponto', 'Gradiente (+)', descent_label], loc='upper right', fontsize='small')
+
+        self.lbl_pos.config(text=f"Posição: ({self.format_number(x, 2)}, {self.format_number(y, 2)})")
+        self.lbl_val.config(text=f"Valor: {self.format_number(val, 4)}")
+        self.lbl_grad.config(
+            text=f"Grad: ({self.format_number(grad[0], 2)}, {self.format_number(grad[1], 2)}) | ||g||={self.format_number(grad_norm, 2)}"
+        )
+        self.lbl_iter.config(text="Iteração: 0")
+        self.set_status("Ponto inicial definido. Solte o mouse para iniciar")
+        self.canvas.draw_idle()
+        return True
+
+    def clean_dynamic_elements(self):
+        self.quiver_grad = self.remove_artist_safe(self.quiver_grad)
+        self.quiver_neg_grad = self.remove_artist_safe(self.quiver_neg_grad)
+        self.scatter_point = self.remove_artist_safe(self.scatter_point)
+        self.line_path = self.remove_artist_safe(self.line_path)
+            
+    def stop_animation(self):
+        self.running = False
+        self.paused = False
+        self.dragging_start_point = False
+        self.reset_optimizer_state()
+        self.btn_pause.config(state="disabled", text="Pausar Animação", bg="#dddddd")
+        if self.timer_id:
+            try:
+                self.root.after_cancel(self.timer_id)
+            except ValueError:
+                pass
+            self.timer_id = None
+
+    def step_gradient_descent(self):
+        if not self.running:
+            return
+            
+        if self.paused:
+            return
+
+        try:
+            max_iter = self.scale_max_iter.get()
+            if self.iter_count >= max_iter:
+                self.running = False
+                self.btn_pause.config(state="disabled")
+                self.set_status("Máximo de iterações atingido")
+                return
+
+            if not self.path_x or not self.path_y:
+                self.interrupt_simulation("trajetória vazia.")
+                return
+
+            alpha = float(self.scale_alpha.get())
+            if not np.isfinite(alpha) or alpha <= 0:
+                self.interrupt_simulation("taxa de aprendizagem inválida.")
+                return
+
+            func_data = FUNCTIONS[self.current_func_name]
+            limits = self.get_numeric_limits(func_data.bounds)
+            
+            curr_x = float(self.path_x[-1])
+            curr_y = float(self.path_y[-1])
+
+            is_valid_point, reason = self.validate_point(curr_x, curr_y, limits)
+            if not is_valid_point:
+                self.interrupt_simulation(reason)
+                return
+            
+            grad, reason = self.safe_eval_grad(func_data, curr_x, curr_y)
+            if reason:
+                self.interrupt_simulation(reason)
+                return
+
+            grad_norm = np.linalg.norm(grad)
+            if grad_norm > limits["max_grad_norm"]:
+                self.interrupt_simulation("gradiente excedeu limite de segurança.")
+                return
+
+            direction, reason = self.compute_descent_direction(
+                func_data,
+                curr_x,
+                curr_y,
+                grad,
+                update_optimizer_state=self.use_adam_var.get()
+            )
+            if reason:
+                self.interrupt_simulation(reason)
+                return
+
+            step = alpha * direction
+            if not np.all(np.isfinite(step)):
+                self.interrupt_simulation("passo de atualização não finito.")
+                return
+
+            step_norm = np.linalg.norm(step)
+            if step_norm > limits["max_step_norm"]:
+                self.interrupt_simulation("passo de atualização muito grande (divergência).")
+                return
+            
+            new_x = curr_x - step[0]
+            new_y = curr_y - step[1]
+
+            is_valid_point, reason = self.validate_point(new_x, new_y, limits)
+            if not is_valid_point:
+                self.interrupt_simulation(reason)
+                return
+
+            new_z, reason = self.safe_eval_value(func_data, new_x, new_y)
+            is_valid_cost, reason_cost = self.validate_cost(new_z, limits)
+            if reason or not is_valid_cost:
+                self.interrupt_simulation(reason or reason_cost)
+                return
+
+            new_grad, reason = self.safe_eval_grad(func_data, new_x, new_y)
+            if reason:
+                self.interrupt_simulation(reason)
+                return
+
+            new_direction, reason = self.compute_descent_direction(
+                func_data,
+                new_x,
+                new_y,
+                new_grad,
+                use_adam_state_for_preview=self.use_adam_var.get()
+            )
+            if reason:
+                self.interrupt_simulation(reason)
+                return
+            
+            self.path_x.append(new_x)
+            self.path_y.append(new_y)
+            self.path_z.append(new_z)
+            self.iter_count += 1
+            
+            if self.line_path:
+                self.line_path.set_data(self.path_x, self.path_y)
+            if self.scatter_point:
+                self.scatter_point.set_data([new_x], [new_y])
+            
+            self.draw_arrows(new_x, new_y, new_grad, new_direction, func_data.bounds)
+            
+            self.lbl_pos.config(text=f"Posição: ({self.format_number(new_x, 2)}, {self.format_number(new_y, 2)})")
+            self.lbl_val.config(text=f"Valor: {self.format_number(new_z, 4)}")
+            self.lbl_grad.config(
+                text=f"Grad: ({self.format_number(new_grad[0], 2)}, {self.format_number(new_grad[1], 2)}) | ||g||={self.format_number(np.linalg.norm(new_grad), 2)}"
+            )
+            self.lbl_iter.config(text=f"Iteração: {self.iter_count}/{max_iter}")
+
+            self.ax_cost.clear()
+            self.ax_cost.set_title("Evolução do Custo")
+            self.ax_cost.set_xlabel("Iterações")
+            self.ax_cost.set_ylabel("Valor f(x,y)")
+            self.ax_cost.grid(True, linestyle='--', alpha=0.5)
+
+            cost_values = np.asarray(self.path_z, dtype=float)
+            finite_mask = np.isfinite(cost_values)
+            if np.any(finite_mask):
+                idx = np.arange(cost_values.size)[finite_mask]
+                self.ax_cost.plot(idx, cost_values[finite_mask], 'r-')
+
+            self.canvas.draw_idle()
+            self.canvas_cost.draw_idle()
+
+            delay = int(self.scale_speed.get())
+            self.timer_id = self.root.after(delay, self.step_gradient_descent)
+        except Exception:
+            self.interrupt_simulation("erro inesperado durante a atualização.")
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    try:
+        root.state('zoomed') # Windows
+    except:
+        try:
+            root.attributes('-zoomed', True) # Linux
+        except:
+            pass # Mac ou outros
+            
+    app = GradientDescentLab(root)
+    root.mainloop()
